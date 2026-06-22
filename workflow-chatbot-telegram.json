@@ -1,0 +1,361 @@
+{
+  "name": "Chatbot Telegram - Clima (OpenWeather + Gemini opcional)",
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ]
+      },
+      "id": "a1b2c3d4-0001-4000-8000-000000000001",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.1,
+      "position": [240, 320],
+      "webhookId": "telegram-clima-webhook",
+      "credentials": {
+        "telegramApi": {
+          "id": "TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "duplicateItem": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "assign-chatid",
+              "name": "chatId",
+              "type": "number",
+              "value": "={{ $json.message.chat.id }}"
+            },
+            {
+              "id": "assign-rawtext",
+              "name": "rawText",
+              "type": "string",
+              "value": "={{ $json.message.text }}"
+            },
+            {
+              "id": "assign-queue",
+              "name": "queue",
+              "type": "string",
+              "value": "={{ $json.message.text.trim().toLowerCase().normalize('NFD').replace(/[\\u0300-\\u036f]/g, '') }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a1b2c3d4-0002-4000-8000-000000000002",
+      "name": "Formatar Entrada",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [460, 320],
+      "notes": "Captura o texto recebido, remove espaços nas pontas, normaliza para minúsculas e remove acentos para adequar ao formato esperado pela OpenWeather (ex.: 'Sao Paulo,SP,BR'). Resultado salvo na variável 'queue'."
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.openweathermap.org/data/2.5/weather",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ $json.queue }}"
+            },
+            {
+              "name": "units",
+              "value": "metric"
+            },
+            {
+              "name": "lang",
+              "value": "pt_br"
+            },
+            {
+              "name": "appid",
+              "value": "={{ $env.OPENWEATHER_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "a1b2c3d4-0003-4000-8000-000000000003",
+      "name": "Consultar OpenWeather",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 320],
+      "notes": "NOTA: o parâmetro de cidade da API OpenWeather chama-se 'q' (não 'queue'). A variável interna que guarda a cidade formatada se chama 'queue' conforme pedido, e seu valor é enviado no parâmetro 'q'. 'neverError' habilitado para que respostas 404 (cidade não encontrada) cheguem ao IF em vez de pararem o workflow com erro."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "cond-cod-200",
+              "leftValue": "={{ $json.cod }}",
+              "rightValue": 200,
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "cond-has-main",
+              "leftValue": "={{ $json.main }}",
+              "rightValue": "",
+              "operator": {
+                "type": "object",
+                "operation": "exists",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1b2c3d4-0004-4000-8000-000000000004",
+      "name": "Validar Resposta",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [900, 320],
+      "notes": "Saída 0 (true) = sucesso: cod=200 e campo 'main' presente. Saída 1 (false) = erro: cidade não encontrada ou resposta inválida."
+    },
+    {
+      "parameters": {
+        "jsCode": "const cidade = $json.name;\nconst temperatura = Math.round($json.main.temp);\nconst mensagem = `🌤️ A temperatura em ${cidade} é de ${temperatura}°C.`;\n\nreturn [{\n  json: {\n    chatId: $('Formatar Entrada').item.json.chatId,\n    cidade,\n    temperatura,\n    message: mensagem\n  }\n}];"
+      },
+      "id": "a1b2c3d4-0005-4000-8000-000000000005",
+      "name": "Gerar Mensagem (Fallback)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 200],
+      "notes": "Gera a mensagem final de forma determinística (sem IA). É usada diretamente quando o Gemini está desativado, sem credenciais, ou falha."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "key",
+              "value": "={{ $env.GEMINI_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [ { parts: [ { text: \"Reescreva a mensagem abaixo de forma natural, amigável e em português do Brasil, mantendo o emoji e os dados de cidade e temperatura sem alterá-los. Responda SOMENTE em JSON, sem markdown, no formato exato {\\\"message\\\":\\\"...\\\",\\\"ok\\\":true}. Mensagem original: \" + $json.message } ] } ], generationConfig: { temperature: 0.1 } }) }}",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0006-4000-8000-000000000006",
+      "name": "Gemini - Melhorar Mensagem (opcional)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1340, 100],
+      "onError": "continueRegularOutput",
+      "continueOnFail": true,
+      "notes": "OPCIONAL. Se GEMINI_API_KEY não estiver configurada, ou a chamada falhar, este nó retorna erro/sem dados, e o nó seguinte usa o fallback determinístico automaticamente. Desative (ou remova) este nó se não quiser usar IA generativa."
+    },
+    {
+      "parameters": {
+        "jsCode": "const fallback = $('Gerar Mensagem (Fallback)').item.json;\nlet finalMessage = fallback.message;\n\ntry {\n  const geminiText = $json.candidates[0].content.parts[0].text;\n  const cleaned = geminiText.replace(/```json|```/g, '').trim();\n  const parsed = JSON.parse(cleaned);\n  if (parsed && parsed.ok && parsed.message) {\n    finalMessage = parsed.message;\n  }\n} catch (e) {\n  // Gemini indisponível, sem credenciais ou resposta inválida: mantém o fallback determinístico\n}\n\nreturn [{\n  json: {\n    chatId: fallback.chatId,\n    message: finalMessage\n  }\n}];"
+      },
+      "id": "a1b2c3d4-0007-4000-8000-000000000007",
+      "name": "Selecionar Mensagem Final",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 200],
+      "notes": "Usa a mensagem do Gemini quando válida (ok:true). Caso contrário, usa sempre o fallback determinístico do nó 'Gerar Mensagem (Fallback)'."
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chatId }}",
+        "text": "={{ $json.message }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "a1b2c3d4-0008-4000-8000-000000000008",
+      "name": "Enviar Resposta",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1780, 200],
+      "credentials": {
+        "telegramApi": {
+          "id": "TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "assign-err-chatid",
+              "name": "chatId",
+              "type": "number",
+              "value": "={{ $('Formatar Entrada').item.json.chatId }}"
+            },
+            {
+              "id": "assign-err-message",
+              "name": "message",
+              "type": "string",
+              "value": "❌ Cidade não encontrada. Use o formato Cidade,UF,BR (ex.: São Paulo,SP,BR)."
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a1b2c3d4-0009-4000-8000-000000000009",
+      "name": "Mensagem de Erro",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [1120, 440]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chatId }}",
+        "text": "={{ $json.message }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "a1b2c3d4-0010-4000-8000-000000000010",
+      "name": "Enviar Erro",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1340, 440],
+      "credentials": {
+        "telegramApi": {
+          "id": "TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Formatar Entrada",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Formatar Entrada": {
+      "main": [
+        [
+          {
+            "node": "Consultar OpenWeather",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Consultar OpenWeather": {
+      "main": [
+        [
+          {
+            "node": "Validar Resposta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validar Resposta": {
+      "main": [
+        [
+          {
+            "node": "Gerar Mensagem (Fallback)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mensagem de Erro",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gerar Mensagem (Fallback)": {
+      "main": [
+        [
+          {
+            "node": "Gemini - Melhorar Mensagem (opcional)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini - Melhorar Mensagem (opcional)": {
+      "main": [
+        [
+          {
+            "node": "Selecionar Mensagem Final",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Selecionar Mensagem Final": {
+      "main": [
+        [
+          {
+            "node": "Enviar Resposta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mensagem de Erro": {
+      "main": [
+        [
+          {
+            "node": "Enviar Erro",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "meta": {
+    "instanceId": "chatbot-telegram-clima-instance"
+  },
+  "active": false
+}
