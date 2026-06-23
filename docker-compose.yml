@@ -16,6 +16,10 @@ services:
       # Variáveis usadas pelo workflow via expressão {{$env.NOME_DA_VARIAVEL}}
       - OPENWEATHER_API_KEY=${OPENWEATHER_API_KEY}
       - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - RATE_LIMIT_USER_SECONDS=${RATE_LIMIT_USER_SECONDS:-5}
+      - RATE_LIMIT_GLOBAL_PER_MINUTE=${RATE_LIMIT_GLOBAL_PER_MINUTE:-60}
+      - LOG_WEBHOOK_URL=${LOG_WEBHOOK_URL}
+      - ADMIN_CHAT_ID=${ADMIN_CHAT_ID}
     volumes:
       - n8n_data:/home/node/.n8n
 
