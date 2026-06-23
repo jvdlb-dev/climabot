@@ -1,5 +1,5 @@
 {
-  "name": "Chatbot Telegram - Clima (OpenWeather + Gemini opcional)",
+  "name": "Chatbot Telegram - Clima (OpenWeather + Gemini opcional + Rate Limit + Métricas)",
   "nodes": [
     {
       "parameters": {
@@ -11,7 +11,10 @@
       "name": "Telegram Trigger",
       "type": "n8n-nodes-base.telegramTrigger",
       "typeVersion": 1.1,
-      "position": [240, 320],
+      "position": [
+        220,
+        400
+      ],
       "webhookId": "telegram-clima-webhook",
       "credentials": {
         "telegramApi": {
@@ -43,6 +46,12 @@
               "name": "queue",
               "type": "string",
               "value": "={{ $json.message.text.trim().toLowerCase().normalize('NFD').replace(/[\\u0300-\\u036f]/g, '') }}"
+            },
+            {
+              "id": "assign-started",
+              "name": "requestStartedAt",
+              "type": "number",
+              "value": "={{ Date.now() }}"
             }
           ]
         },
@@ -52,8 +61,184 @@
       "name": "Formatar Entrada",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
-      "position": [460, 320],
-      "notes": "Captura o texto recebido, remove espaços nas pontas, normaliza para minúsculas e remove acentos para adequar ao formato esperado pela OpenWeather (ex.: 'Sao Paulo,SP,BR'). Resultado salvo na variável 'queue'."
+      "position": [
+        440,
+        400
+      ],
+      "notes": "Captura o texto, normaliza (sem espaços/acentos/minúsculas) na variável 'queue' e marca o timestamp inicial 'requestStartedAt' (usado depois para medir latência nos logs)."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "cond-status-text",
+              "leftValue": "={{ $json.rawText.trim().toLowerCase() }}",
+              "rightValue": "/status",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "cond-status-admin",
+              "leftValue": "={{ $json.chatId }}",
+              "rightValue": "={{ $env.ADMIN_CHAT_ID }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1b2c3d4-0011-4000-8000-000000000011",
+      "name": "É Comando /status?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        280
+      ],
+      "notes": "Permite que o ADMIN_CHAT_ID consulte as métricas do bot enviando '/status' pelo Telegram, sem passar pelo rate limiting nem pela OpenWeather."
+    },
+    {
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\nconst m = staticData.metrics || { total: 0, sucesso: 0, erro: 0, rateLimited: 0, ativadoEm: new Date().toISOString() };\n\nconst total = m.total || 0;\nconst sucesso = m.sucesso || 0;\nconst erro = m.erro || 0;\nconst rateLimited = m.rateLimited || 0;\nconst taxaErro = total > 0 ? ((erro / total) * 100).toFixed(1) : '0.0';\n\nconst texto = `📊 Status do chatbot\nDesde: ${m.ativadoEm || 'N/A'}\nTotal de pedidos: ${total}\n✅ Sucesso: ${sucesso}\n❌ Erros: ${erro} (${taxaErro}%)\n⏳ Bloqueados por rate limit: ${rateLimited}`;\n\nreturn [{\n  json: {\n    chatId: $json.chatId,\n    message: texto\n  }\n}];"
+      },
+      "id": "a1b2c3d4-0012-4000-8000-000000000012",
+      "name": "Gerar Relatório de Métricas",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        200
+      ],
+      "notes": "Lê os contadores acumulados no static data do workflow e monta uma mensagem resumida para o admin."
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chatId }}",
+        "text": "={{ $json.message }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "a1b2c3d4-0013-4000-8000-000000000013",
+      "name": "Enviar Status",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1100,
+        200
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\nstaticData.rateLimit = staticData.rateLimit || { lastByChat: {}, globalWindowStart: 0, globalCount: 0 };\nconst rl = staticData.rateLimit;\n\nconst now = Date.now();\nconst chatId = $json.chatId;\n\nconst userCooldownMs = parseInt($env.RATE_LIMIT_USER_SECONDS || '5', 10) * 1000;\nconst globalLimitPerMinute = parseInt($env.RATE_LIMIT_GLOBAL_PER_MINUTE || '60', 10);\n\nlet limited = false;\nlet motivo = null;\n\n// Limite por usuário: evita que o mesmo chat dispare várias chamadas em sequência\nconst lastForChat = rl.lastByChat[chatId] || 0;\nif (now - lastForChat < userCooldownMs) {\n  limited = true;\n  motivo = 'usuario';\n}\n\n// Limite global: protege a cota da API OpenWeather contra picos de mensagens simultâneas\nif (!limited) {\n  if (now - rl.globalWindowStart > 60000) {\n    rl.globalWindowStart = now;\n    rl.globalCount = 0;\n  }\n  rl.globalCount += 1;\n  if (rl.globalCount > globalLimitPerMinute) {\n    limited = true;\n    motivo = 'global';\n  }\n}\n\nif (!limited) {\n  rl.lastByChat[chatId] = now;\n}\n\nreturn [{\n  json: {\n    ...$json,\n    limited,\n    motivoRateLimit: motivo\n  }\n}];"
+      },
+      "id": "a1b2c3d4-0014-4000-8000-000000000014",
+      "name": "Rate Limiting",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        460
+      ],
+      "notes": "Aplica dois limites usando o static data do workflow (sem dependências externas): cooldown por usuário (RATE_LIMIT_USER_SECONDS, padrão 5s) e limite global por minuto (RATE_LIMIT_GLOBAL_PER_MINUTE, padrão 60). Nota: static data não é atômico sob concorrência muito alta; para volume grande, considere mover o contador para Redis/DB externo."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "cond-limited",
+              "leftValue": "={{ $json.limited }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1b2c3d4-0015-4000-8000-000000000015",
+      "name": "Bloqueado por Rate Limit?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "rl-tipo",
+              "name": "tipo",
+              "type": "string",
+              "value": "ratelimited"
+            },
+            {
+              "id": "rl-chatid",
+              "name": "chatId",
+              "type": "number",
+              "value": "={{ $json.chatId }}"
+            },
+            {
+              "id": "rl-queue",
+              "name": "queue",
+              "type": "string",
+              "value": "={{ $('Formatar Entrada').item.json.queue }}"
+            },
+            {
+              "id": "rl-started",
+              "name": "requestStartedAt",
+              "type": "number",
+              "value": "={{ $('Formatar Entrada').item.json.requestStartedAt }}"
+            },
+            {
+              "id": "rl-message",
+              "name": "message",
+              "type": "string",
+              "value": "={{ $json.motivoRateLimit === 'usuario' ? '⏳ Você está enviando mensagens muito rápido. Aguarde alguns segundos e tente novamente.' : '🚦 O bot está recebendo muitas solicitações agora. Tente novamente em um minuto.' }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a1b2c3d4-0016-4000-8000-000000000016",
+      "name": "Mensagem Rate Limit",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1320,
+        520
+      ]
     },
     {
       "parameters": {
@@ -92,8 +277,11 @@
       "name": "Consultar OpenWeather",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [680, 320],
-      "notes": "NOTA: o parâmetro de cidade da API OpenWeather chama-se 'q' (não 'queue'). A variável interna que guarda a cidade formatada se chama 'queue' conforme pedido, e seu valor é enviado no parâmetro 'q'. 'neverError' habilitado para que respostas 404 (cidade não encontrada) cheguem ao IF em vez de pararem o workflow com erro."
+      "position": [
+        1320,
+        380
+      ],
+      "notes": "NOTA: o parâmetro de cidade da API OpenWeather chama-se 'q'. A variável interna 'queue' guarda a cidade formatada e é enviada nesse parâmetro 'q'. 'neverError' habilitado para que respostas 404 (cidade não encontrada) cheguem ao IF em vez de pararem o workflow com erro."
     },
     {
       "parameters": {
@@ -132,7 +320,10 @@
       "name": "Validar Resposta",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
-      "position": [900, 320],
+      "position": [
+        1540,
+        380
+      ],
       "notes": "Saída 0 (true) = sucesso: cod=200 e campo 'main' presente. Saída 1 (false) = erro: cidade não encontrada ou resposta inválida."
     },
     {
@@ -143,7 +334,10 @@
       "name": "Gerar Mensagem (Fallback)",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1120, 200],
+      "position": [
+        1760,
+        280
+      ],
       "notes": "Gera a mensagem final de forma determinística (sem IA). É usada diretamente quando o Gemini está desativado, sem credenciais, ou falha."
     },
     {
@@ -161,48 +355,34 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ contents: [ { parts: [ { text: \"Reescreva a mensagem abaixo de forma natural, amigável e em português do Brasil, mantendo o emoji e os dados de cidade e temperatura sem alterá-los. Responda SOMENTE em JSON, sem markdown, no formato exato {\\\"message\\\":\\\"...\\\",\\\"ok\\\":true}. Mensagem original: \" + $json.message } ] } ], generationConfig: { temperature: 0.1 } }) }}",
+        "jsonBody": "={{ JSON.stringify({ contents: [ { parts: [ { text: \\\"Reescreva a mensagem abaixo de forma natural, amigável e em português do Brasil, mantendo o emoji e os dados de cidade e temperatura sem alterá-los. Responda SOMENTE em JSON, sem markdown, no formato exato {\\\\\\\"message\\\\\\\":\\\\\\\"...\\\\\\\",\\\\\\\"ok\\\\\\\":true}. Mensagem original: \\\" + $json.message } ] } ], generationConfig: { temperature: 0.1 } }) }}",
         "options": {}
       },
       "id": "a1b2c3d4-0006-4000-8000-000000000006",
       "name": "Gemini - Melhorar Mensagem (opcional)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [1340, 100],
+      "position": [
+        1980,
+        280
+      ],
       "onError": "continueRegularOutput",
       "continueOnFail": true,
-      "notes": "OPCIONAL. Se GEMINI_API_KEY não estiver configurada, ou a chamada falhar, este nó retorna erro/sem dados, e o nó seguinte usa o fallback determinístico automaticamente. Desative (ou remova) este nó se não quiser usar IA generativa."
+      "notes": "OPCIONAL. Sem GEMINI_API_KEY configurada, ou se a chamada falhar, o nó seguinte usa o fallback determinístico automaticamente."
     },
     {
       "parameters": {
-        "jsCode": "const fallback = $('Gerar Mensagem (Fallback)').item.json;\nlet finalMessage = fallback.message;\n\ntry {\n  const geminiText = $json.candidates[0].content.parts[0].text;\n  const cleaned = geminiText.replace(/```json|```/g, '').trim();\n  const parsed = JSON.parse(cleaned);\n  if (parsed && parsed.ok && parsed.message) {\n    finalMessage = parsed.message;\n  }\n} catch (e) {\n  // Gemini indisponível, sem credenciais ou resposta inválida: mantém o fallback determinístico\n}\n\nreturn [{\n  json: {\n    chatId: fallback.chatId,\n    message: finalMessage\n  }\n}];"
+        "jsCode": "const fallback = $('Gerar Mensagem (Fallback)').item.json;\nlet finalMessage = fallback.message;\n\ntry {\n  const geminiText = $json.candidates[0].content.parts[0].text;\n  const cleaned = geminiText.replace(/```json|```/g, '').trim();\n  const parsed = JSON.parse(cleaned);\n  if (parsed && parsed.ok && parsed.message) {\n    finalMessage = parsed.message;\n  }\n} catch (e) {\n  // Gemini indisponível, sem credenciais ou resposta inválida: mantém o fallback determinístico\n}\n\nreturn [{\n  json: {\n    tipo: 'success',\n    chatId: fallback.chatId,\n    message: finalMessage,\n    cidade: fallback.cidade,\n    temperatura: fallback.temperatura,\n    queue: $('Formatar Entrada').item.json.queue,\n    requestStartedAt: $('Formatar Entrada').item.json.requestStartedAt\n  }\n}];"
       },
       "id": "a1b2c3d4-0007-4000-8000-000000000007",
       "name": "Selecionar Mensagem Final",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1560, 200],
-      "notes": "Usa a mensagem do Gemini quando válida (ok:true). Caso contrário, usa sempre o fallback determinístico do nó 'Gerar Mensagem (Fallback)'."
-    },
-    {
-      "parameters": {
-        "chatId": "={{ $json.chatId }}",
-        "text": "={{ $json.message }}",
-        "additionalFields": {
-          "appendAttribution": false
-        }
-      },
-      "id": "a1b2c3d4-0008-4000-8000-000000000008",
-      "name": "Enviar Resposta",
-      "type": "n8n-nodes-base.telegram",
-      "typeVersion": 1.2,
-      "position": [1780, 200],
-      "credentials": {
-        "telegramApi": {
-          "id": "TELEGRAM_CREDENTIAL_ID",
-          "name": "Telegram account"
-        }
-      }
+      "position": [
+        2200,
+        280
+      ],
+      "notes": "Usa a mensagem do Gemini quando válida (ok:true); senão usa sempre o fallback determinístico. Marca tipo='success' para roteamento/log."
     },
     {
       "parameters": {
@@ -210,10 +390,28 @@
         "assignments": {
           "assignments": [
             {
+              "id": "assign-err-tipo",
+              "name": "tipo",
+              "type": "string",
+              "value": "error"
+            },
+            {
               "id": "assign-err-chatid",
               "name": "chatId",
               "type": "number",
               "value": "={{ $('Formatar Entrada').item.json.chatId }}"
+            },
+            {
+              "id": "assign-err-queue",
+              "name": "queue",
+              "type": "string",
+              "value": "={{ $('Formatar Entrada').item.json.queue }}"
+            },
+            {
+              "id": "assign-err-started",
+              "name": "requestStartedAt",
+              "type": "number",
+              "value": "={{ $('Formatar Entrada').item.json.requestStartedAt }}"
             },
             {
               "id": "assign-err-message",
@@ -229,7 +427,155 @@
       "name": "Mensagem de Erro",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
-      "position": [1120, 440]
+      "position": [
+        1760,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\nstaticData.metrics = staticData.metrics || { total: 0, sucesso: 0, erro: 0, rateLimited: 0, ativadoEm: new Date().toISOString() };\nconst m = staticData.metrics;\n\nm.total += 1;\nif ($json.tipo === 'success') m.sucesso += 1;\nif ($json.tipo === 'error') m.erro += 1;\nif ($json.tipo === 'ratelimited') m.rateLimited += 1;\n\nconst startedAt = $json.requestStartedAt;\nconst latencyMs = startedAt ? (Date.now() - startedAt) : null;\n\nconst logEntry = {\n  timestamp: new Date().toISOString(),\n  tipo: $json.tipo,\n  chatId: $json.chatId,\n  cidade: $json.cidade || null,\n  queue: $json.queue || null,\n  latencyMs,\n  totalAcumulado: m.total\n};\n\n// Aparece nos logs de execução do n8n (terminal / docker logs / serviço de hospedagem)\nconsole.log('[chatbot-clima]', JSON.stringify(logEntry));\n\nreturn [{\n  json: {\n    ...$json,\n    logEntry\n  }\n}];"
+      },
+      "id": "a1b2c3d4-0017-4000-8000-000000000017",
+      "name": "Registrar Métrica",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2000,
+        460
+      ],
+      "notes": "Atualiza contadores persistentes (total/sucesso/erro/rateLimited) no static data do workflow e grava um log estruturado via console.log. Esses contadores alimentam o comando /status."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LOG_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.logEntry) }}",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0018-4000-8000-000000000018",
+      "name": "Enviar Log (Webhook opcional)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2220,
+        560
+      ],
+      "onError": "continueRegularOutput",
+      "continueOnFail": true,
+      "notes": "OPCIONAL. Envia o log estruturado para um endpoint externo (Grafana Loki, Datadog, um Webhook de planilha, etc.) definido em LOG_WEBHOOK_URL. Roda em paralelo ao roteamento principal — se não houver URL configurada ou a chamada falhar, isso não afeta o envio da resposta ao usuário (continueOnFail)."
+    },
+    {
+      "parameters": {
+        "mode": "rules",
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose"
+                },
+                "conditions": [
+                  {
+                    "id": "sw-success",
+                    "leftValue": "={{ $json.tipo }}",
+                    "rightValue": "success",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "outputKey": "success"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose"
+                },
+                "conditions": [
+                  {
+                    "id": "sw-error",
+                    "leftValue": "={{ $json.tipo }}",
+                    "rightValue": "error",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "outputKey": "error"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose"
+                },
+                "conditions": [
+                  {
+                    "id": "sw-ratelimited",
+                    "leftValue": "={{ $json.tipo }}",
+                    "rightValue": "ratelimited",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "outputKey": "ratelimited"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "none"
+        }
+      },
+      "id": "a1b2c3d4-0019-4000-8000-000000000019",
+      "name": "Rotear por Tipo",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        2220,
+        380
+      ],
+      "notes": "Direciona cada execução ao nó de envio correto com base no campo 'tipo': success / error / ratelimited."
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chatId }}",
+        "text": "={{ $json.message }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "a1b2c3d4-0008-4000-8000-000000000008",
+      "name": "Enviar Resposta",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2460,
+        280
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      }
     },
     {
       "parameters": {
@@ -243,7 +589,33 @@
       "name": "Enviar Erro",
       "type": "n8n-nodes-base.telegram",
       "typeVersion": 1.2,
-      "position": [1340, 440],
+      "position": [
+        2460,
+        380
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chatId }}",
+        "text": "={{ $json.message }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "a1b2c3d4-0020-4000-8000-000000000020",
+      "name": "Enviar Aviso Rate Limit",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2460,
+        480
+      ],
       "credentials": {
         "telegramApi": {
           "id": "TELEGRAM_CREDENTIAL_ID",
@@ -268,7 +640,76 @@
       "main": [
         [
           {
+            "node": "É Comando /status?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "É Comando /status?": {
+      "main": [
+        [
+          {
+            "node": "Gerar Relatório de Métricas",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Rate Limiting",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gerar Relatório de Métricas": {
+      "main": [
+        [
+          {
+            "node": "Enviar Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate Limiting": {
+      "main": [
+        [
+          {
+            "node": "Bloqueado por Rate Limit?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Bloqueado por Rate Limit?": {
+      "main": [
+        [
+          {
+            "node": "Mensagem Rate Limit",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
             "node": "Consultar OpenWeather",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mensagem Rate Limit": {
+      "main": [
+        [
+          {
+            "node": "Registrar Métrica",
             "type": "main",
             "index": 0
           }
@@ -330,7 +771,7 @@
       "main": [
         [
           {
-            "node": "Enviar Resposta",
+            "node": "Registrar Métrica",
             "type": "main",
             "index": 0
           }
@@ -341,7 +782,48 @@
       "main": [
         [
           {
+            "node": "Registrar Métrica",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Registrar Métrica": {
+      "main": [
+        [
+          {
+            "node": "Rotear por Tipo",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Enviar Log (Webhook opcional)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rotear por Tipo": {
+      "main": [
+        [
+          {
+            "node": "Enviar Resposta",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
             "node": "Enviar Erro",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Enviar Aviso Rate Limit",
             "type": "main",
             "index": 0
           }
